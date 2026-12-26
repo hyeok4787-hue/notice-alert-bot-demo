@@ -6,8 +6,10 @@
 · 표준 라이브러리만 사용 — 설치할 패키지 0개, 서버 0대(GitHub Actions 무료 실행)
 · config.json 에 적은 공개 RSS / 공개 HTML 목록 페이지를 읽어 '새 공고'만 텔레그램으로 보냅니다.
 · TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID 가 없으면 DRY_RUN(콘솔 출력만, exit 0)으로 안전하게 동작합니다.
+  → DRY_RUN(--dry-run · DRY_RUN 환경변수 · 토큰/chat_id 미설정)에서는 seen.json 을 저장하거나 덮어쓰지 않습니다.
 · 같은 소스가 2회 연속 실패(HTTP 오류·파싱 0건)하면 [점검 필요] 장애 알림을 먼저 보냅니다.
   → 사이트가 막히거나 구조가 바뀌어 '먹통'이 된 사실을 고객이 나중에가 아니라 먼저 알게 됩니다.
+  → alerted · 복구 카운트 확정은 텔레그램 발송이 성공한 뒤에만 반영합니다(실패하면 다음 실행에서 재시도).
 
 실행 예시:
     python3 check_notices.py                      # 정상 실행 (GitHub Actions가 3시간마다 호출)
@@ -399,10 +401,40 @@ def is_urgent(item: dict, dl_days, urgent_days: int, urgent_keywords) -> bool:
     return bool(matched_keywords(item["title"], urgent_keywords))
 
 
+def strip_leading_org(title: str, org: str) -> str:
+    """제목 앞에 이미 기관명이 `[기관명]`(또는 기관명 그대로)으로 붙어 있으면 그 반복 접두를 떼어 낸다.
+
+    예) org='강동구 청년해냄센터', title='[강동구 청년해냄센터] [강동구 청년해냄센터] 2027년 모집'
+        → '2027년 모집'  (format_notice 가 '[강동구 청년해냄센터] ' 를 한 번만 다시 붙인다)
+    """
+    out = clean_text(title)
+    org_norm = clean_text(org)
+    if not org_norm:
+        return out
+    org_lower = org_norm.casefold()
+    while out:
+        m = re.match(r"^\[\s*([^\]]+?)\s*\]\s*", out)
+        if m and clean_text(m.group(1)).casefold() == org_lower:
+            out = out[m.end():].lstrip()
+            continue
+        if out.casefold().startswith(org_lower):
+            rest = out[len(org_norm):]
+            if not rest or rest[0] in " \t:·-–—]/>|":
+                out = rest.lstrip(" \t:·-–—]/>|").lstrip()
+                continue
+        break
+    return out
+
+
 def format_notice(item: dict, keywords, dl_days, urgent: bool) -> str:
     """텔레그램 알림 문구: [기관명] 제목 / 키워드: … / 마감·등록 / 바로가기 링크."""
-    org = item.get("org") or ""
-    head = f"[{org}] {item['title']}" if org else item["title"]
+    org = clean_text(item.get("org") or "")
+    title = clean_text(item.get("title") or "")
+    if org:
+        title = strip_leading_org(title, org)
+        head = f"[{org}] {title}".strip()
+    else:
+        head = title
     head = f"🔔 [긴급/마감임박] {head}" if urgent else f"🔔 {head}"
     lines = [head]
     if keywords:
@@ -557,21 +589,24 @@ def run_once(config: dict, state: dict, dry_run: bool = False, force_fail: dict 
             st["last_failure"] = stamp
             log(f"[실패] {sname}: {st['last_error']} (연속 {failures}회)")
             if failures >= health_threshold and not st.get("alerted"):
-                st["alerted"] = True
-                outbox.append({"type": "health",
+                # alerted = True 확정은 아래 4) 발송 단계에서 텔레그램 발송이 성공한 뒤에만
+                outbox.append({"type": "health", "source_id": sid,
                                "text": format_health_alert(sname, failures, st["last_error"])})
             continue
 
         # 2) 성공 — 연속 실패 카운트 초기화, 복구 알림
         prev_failures = int(st.get("consecutive_failures", 0))
         was_alerted = bool(st.get("alerted"))
-        st["consecutive_failures"] = 0
-        st["alerted"] = False
         st["last_success"] = stamp
-        st["last_error"] = None
         st["items_parsed"] = len(items)
         if was_alerted and prev_failures >= health_threshold:
-            outbox.append({"type": "recovery", "text": format_recovery(sname, prev_failures)})
+            # [복구 완료] 발송이 성공해야만 alerted=False·카운트 초기화를 확정한다 (4) 발송 단계)
+            outbox.append({"type": "recovery", "source_id": sid,
+                           "text": format_recovery(sname, prev_failures)})
+        else:
+            st["consecutive_failures"] = 0
+            st["alerted"] = False
+            st["last_error"] = None
 
         # 3) 중복 제거 → 키워드 필터 → 마감 지남 제외 → 긴급 표시 → 발송 대기열
         new_count = filtered_count = 0
@@ -597,6 +632,7 @@ def run_once(config: dict, state: dict, dry_run: bool = False, force_fail: dict 
         log(f"[성공] {sname}: 공고 {len(items)}건 수집 · 신규 알림 {new_count}건 · 필터 제외 {filtered_count}건")
 
     # 4) 발송 — 발송에 성공한 공고만 seen 에 기록 (실패하면 다음 실행에 재시도)
+    #    장애([점검 필요])·복구([복구 완료]) 상태 확정도 발송 성공 후에만 반영한다.
     for msg in outbox:
         if msg["type"] == "notice" and not dry_run:
             first_line = msg["text"].splitlines()[0]
@@ -604,6 +640,22 @@ def run_once(config: dict, state: dict, dry_run: bool = False, force_fail: dict 
         ok = send_message(token, chat_id, msg["text"], dry_run)
         if msg.get("uid") and ok:
             state["seen"][msg["uid"]] = stamp
+        if msg["type"] == "health":
+            if ok:
+                src_state = state["sources"].setdefault(msg["source_id"], {})
+                src_state["alerted"] = True
+                src_state["alerted_at"] = stamp
+            else:
+                log("[경고] [점검 필요] 알림 발송 실패 — alerted 를 확정하지 않고 다음 실행에서 재시도합니다.")
+        elif msg["type"] == "recovery":
+            if ok:
+                src_state = state["sources"].setdefault(msg["source_id"], {})
+                src_state["alerted"] = False
+                src_state["consecutive_failures"] = 0
+                src_state["last_error"] = None
+                src_state["recovered_at"] = stamp
+            else:
+                log("[경고] [복구 완료] 알림 발송 실패 — alerted·실패 카운트를 유지하고 다음 실행에서 재시도합니다.")
 
     state["seen"] = trim_seen(state["seen"], seen_limit)
     state["updated_at"] = stamp
@@ -632,6 +684,14 @@ def self_test_health_alert(config: dict, state: dict) -> int:
     return 0
 
 
+def is_dry_run(cli_dry_run: bool) -> bool:
+    """CLI --dry-run · DRY_RUN 환경변수 · 토큰/chat_id 미설정 중 하나라도 해당하면 DRY_RUN."""
+    env_flag = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes", "on")
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    return bool(cli_dry_run) or env_flag or not token or not chat_id
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="공고 알림 초미니 봇 (notice-alert-bot-demo)")
     parser.add_argument("--config", default=DEFAULT_CONFIG, help="설정 파일 경로 (기본 config.json)")
@@ -651,9 +711,14 @@ def main(argv=None) -> int:
     if args.test_health_alert:
         return self_test_health_alert(config, load_state(args.state))
 
+    dry_run = is_dry_run(args.dry_run)
     state = load_state(args.state)
-    code = run_once(config, state, dry_run=args.dry_run)
-    save_state(args.state, state)
+    code = run_once(config, state, dry_run=dry_run)
+    if dry_run:
+        # DRY_RUN(토큰/chat_id 미설정 포함)에서는 seen.json 을 기록·덮어쓰지 않는다
+        log("[DRY_RUN] seen.json 은 변경하지 않습니다.")
+    else:
+        save_state(args.state, state)
     return code
 
 
