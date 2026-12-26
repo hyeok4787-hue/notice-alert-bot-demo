@@ -1,0 +1,59 @@
+{
+  "settings": {
+    "max_notifications_per_run": 6,
+    "seen_limit": 200,
+    "urgent_days": 3,
+    "health_alert_threshold": 2,
+    "timeout_seconds": 15,
+    "retries": 1,
+    "urgent_keywords": [
+      "긴급",
+      "마감임박",
+      "조기마감",
+      "선착순",
+      "오늘마감",
+      "금일마감"
+    ]
+  },
+  "filters": {
+    "include_keywords": ["청년", "보조금", "창업", "지원"],
+    "exclude_keywords": ["채용", "인사"]
+  },
+  "sources": [
+    {
+      "id": "kstartup",
+      "name": "K-Startup 사업공고(모집중)",
+      "type": "html",
+      "url": "https://www.k-startup.go.kr/web/contents/bizpbanc-ongoing.do",
+      "row_selector": "#bizPbancList li",
+      "title_selector": "p.tit",
+      "link_regex": "go_view\\((\\d+)\\)",
+      "link_template": "https://www.k-startup.go.kr/web/contents/bizpbanc-ongoing.do?schM=view&id=\\1",
+      "date_regex": "등록일자\\s*(\\d{4}-\\d{2}-\\d{2})",
+      "deadline_regex": "마감일자\\s*(\\d{4}-\\d{2}-\\d{2})",
+      "date_format": "%Y-%m-%d",
+      "org_selector": "div.bottom span.list",
+      "org_index": 1
+    },
+    {
+      "id": "mss",
+      "name": "중소벤처기업부 사업공고",
+      "type": "html",
+      "url": "https://www.mss.go.kr/site/smba/ex/bbs/List.do?cbIdx=310",
+      "row_selector": "div.board_list tbody tr",
+      "title_selector": "td.subject a.pc-detail",
+      "link_regex": "doBbsFView\\('310','(\\d+)'",
+      "link_template": "https://www.mss.go.kr/site/smba/ex/bbs/View.do?cbIdx=310&bcIdx=\\1",
+      "date_regex": "(\\d{4}\\.\\d{2}\\.\\d{2})",
+      "date_format": "%Y.%m.%d",
+      "org": "중소벤처기업부"
+    },
+    {
+      "id": "kstartup_rss",
+      "name": "K-Startup 공고 RSS",
+      "type": "rss",
+      "url": "https://www.k-startup.go.kr/web/contents/rss/bizpbanc-ongoing.do",
+      "org": "K-Startup"
+    }
+  ]
+}
